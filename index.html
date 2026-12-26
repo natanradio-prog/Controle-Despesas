@@ -2385,7 +2385,7 @@ function applyAllData(json){
 
 // ─── Google Drive sync ──────────────────────────────────────────────────────
 var CLIENT_ID='901113028963-h32lerf3on87vu2qf5i0m6ajsqak1fq7.apps.googleusercontent.com';
-var SCOPES='https://www.googleapis.com/auth/drive.appdata';
+var SCOPES='https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file';
 var gdriveReady=false, gAccessToken=null, gFileId=null, syncTimeout=null;
 var gPageJustLoaded=true;
 var DRIVE_FILE_NAME='despesas_app_data.json';
@@ -2404,10 +2404,14 @@ function gapiLoaded(){
       gdriveReady=true;
       var token=localStorage.getItem('g_access_token');
       var exp=parseInt(localStorage.getItem('g_token_exp')||'0');
-      if(token && Date.now()<exp){
+      if(token && Date.now()<exp && localStorage.getItem('g_token_scopes')===SCOPES){
         gAccessToken=token;
         updateSyncDot();
         loadFromDrive();
+      } else if(token && localStorage.getItem('g_token_scopes')!==SCOPES){
+        // token antigo (só appdata): descarta; Natan toca em "Conectar" e autoriza o arquivo visível
+        localStorage.removeItem('g_access_token');
+        localStorage.removeItem('g_token_exp');
       }
     });
   });
@@ -2424,8 +2428,13 @@ function driveLogin(){
     scope:SCOPES,
     callback:function(resp){
       if(resp.error) return;
+      if(google.accounts.oauth2.hasGrantedAllScopes && !google.accounts.oauth2.hasGrantedAllScopes(resp,'https://www.googleapis.com/auth/drive.appdata','https://www.googleapis.com/auth/drive.file')){
+        alert('Para usar o arquivo visível no Drive, marque TODAS as permissões na tela do Google e tente de novo.');
+        return;
+      }
       gAccessToken=resp.access_token;
       localStorage.setItem('g_access_token',gAccessToken);
+      localStorage.setItem('g_token_scopes',SCOPES);
       localStorage.setItem('g_token_exp',String(Date.now()+3500000));
       updateSyncDot();
       gPageJustLoaded=true;
@@ -2438,85 +2447,395 @@ function driveLogin(){
 function driveLogout(){
   gAccessToken=null;
   gFileId=null;
+  gBase=null;
   localStorage.removeItem('g_access_token');
+  localStorage.removeItem('g_token_scopes');
   localStorage.removeItem('g_token_exp');
   updateSyncStatus('offline');
 }
 
-function findOrCreateFile(cb){
-  if(gFileId){cb(gFileId);return;}
-  gapi.client.request({
-    path:'https://www.googleapis.com/drive/v3/files',
-    method:'GET',
-    params:{spaces:'appDataFolder',q:"name='"+DRIVE_FILE_NAME+"'",fields:'files(id,name)'}
-  }).then(function(r){
-    var files=(r.result&&r.result.files)||[];
-    if(files.length>0){
-      gFileId=files[0].id;
-      cb(gFileId);
-    } else {
-      gapi.client.request({
-        path:'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
-        method:'POST',
-        headers:{'Content-Type':'multipart/related; boundary=bound'},
-        body:'--bound\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+
-             JSON.stringify({name:DRIVE_FILE_NAME,parents:['appDataFolder']})+
-             '\r\n--bound\r\nContent-Type: application/json\r\n\r\n{}\r\n--bound--'
-      }).then(function(r2){
-        gFileId=r2.result.id;
-        cb(gFileId);
-      },function(){updateSyncStatus('error');});
+// ─── Arquivo VISÍVEL no Drive (seu-nono-dados.json) ─────────────────────────
+// PRECEDÊNCIA: o arquivo visível é a fonte da verdade. O appDataFolder
+// (despesas_app_data.json) só é LIDO uma vez, para migrar, e NUNCA é alterado
+// nem apagado (fica como backup da transição).
+var VIS_FILE_NAME='seu-nono-dados.json';
+var VIS_BKP_NAME='seu-nono-backup.json';
+var VIS_PROPS={app:'seu-nono',tipo:'dados'};
+var VIS_BKP_PROPS={app:'seu-nono',tipo:'backup'};
+var VIS_SCHEMA=1;
+var VIS_KEYS=['expenses','notes','receitas','cats','archivedCats','nk'];
+var VIS_FIELDS='id,name,trashed,md5Checksum,headRevisionId,modifiedTime';
+var VIS_BKP_MIN=10*60*1000; // backup rolante: no máx. 1 gravação a cada 10 min
+var gBase=null;             // último estado conhecido do Drive: {sig, raw, data}
+var gSaveBusy=false, gSaveAgain=false, gWarnedBad=false;
+
+// requisição autenticada (sempre com Authorization explícito)
+function gReq(opts,ok,fail){
+  opts.headers=opts.headers||{};
+  opts.headers.Authorization='Bearer '+gAccessToken;
+  gapi.client.request(opts).then(ok,fail||function(){});
+}
+
+// assinatura de conteúdo/revisão do arquivo (null se o Drive não informou)
+function visSig(m){
+  return (m&&m.md5Checksum&&m.headRevisionId)?(m.md5Checksum+'|'+m.headRevisionId):null;
+}
+
+function visCollectNk(){
+  var nk={};
+  for(var yy=2025;yy<=2027;yy++){
+    for(var mm=1;mm<=12;mm++){
+      var k='nk_'+yy+'_'+mm;
+      var v=localStorage.getItem(k);
+      if(v) nk[k]=JSON.parse(v);
     }
-  },function(){updateSyncStatus('error');});
+  }
+  return nk;
+}
+function visBuildLocal(){
+  return {expenses:expenses,notes:notes,receitas:receitas,cats:cats,archivedCats:archivedCats,nk:visCollectNk()};
+}
+
+function visParse(raw){
+  if(raw===null||raw===undefined) throw new Error('vazio');
+  var t=String(raw).replace(/^\uFEFF/,'').trim();
+  if(!t) return {};
+  var o=JSON.parse(t);
+  if(!o||typeof o!=='object'||Array.isArray(o)) throw new Error('formato');
+  return o;
+}
+
+// monta o objeto a gravar: PRESERVA campos desconhecidos do estado-base,
+// sobrepõe só as 6 chaves conhecidas e (opcional) carimba os metadados
+function visCompose(baseData,local,withMeta){
+  var o={},k,i;
+  if(baseData){ for(k in baseData){ if(Object.prototype.hasOwnProperty.call(baseData,k)) o[k]=baseData[k]; } }
+  for(i=0;i<VIS_KEYS.length;i++) o[VIS_KEYS[i]]=local[VIS_KEYS[i]];
+  if(withMeta){
+    if(!o.schemaVersion) o.schemaVersion=VIS_SCHEMA;
+    o.updatedAt=new Date().toISOString();
+    o.updatedBy='app';
+  }
+  return o;
+}
+function visSame(a,b){
+  for(var i=0;i<VIS_KEYS.length;i++){
+    if(snCanon(a[VIS_KEYS[i]])!==snCanon(b[VIS_KEYS[i]])) return false;
+  }
+  return true;
+}
+
+// ── operações no Drive ──
+function visMeta(fid,cb){ // cb(meta|null, status)
+  gReq({path:'https://www.googleapis.com/drive/v3/files/'+fid,method:'GET',params:{fields:VIS_FIELDS}},
+    function(r){cb(r.result,200);},
+    function(e){cb(null,(e&&e.status)||0);});
+}
+function visContent(fid,cb){ // cb(textoBruto|null)
+  gReq({path:'https://www.googleapis.com/drive/v3/files/'+fid,method:'GET',params:{alt:'media'}},
+    function(r){cb(typeof r.body==='string'?r.body:null);},
+    function(){cb(null);});
+}
+// leitura consistente: meta → conteúdo → meta (repete se mudou no meio)
+function visRead(fid,cb,tries){ // cb({meta,raw}|null, status)
+  tries=tries||0;
+  visMeta(fid,function(m1,st){
+    if(!m1||m1.trashed){cb(null,m1?404:st);return;}
+    visContent(fid,function(raw){
+      if(raw===null){cb(null,0);return;}
+      visMeta(fid,function(m2){
+        if(m2&&visSig(m2)!==visSig(m1)&&tries<3){visRead(fid,cb,tries+1);return;}
+        cb({meta:m2||m1,raw:raw},200);
+      });
+    });
+  });
+}
+function visFind(name,tipo,cb){ // cb(arquivo|null, erro)
+  var q="name='"+name+"' and trashed=false and properties has { key='app' and value='seu-nono' } and properties has { key='tipo' and value='"+tipo+"' }";
+  gReq({path:'https://www.googleapis.com/drive/v3/files',method:'GET',
+        params:{spaces:'drive',q:q,orderBy:'modifiedTime desc',pageSize:10,fields:'files('+VIS_FIELDS+')'}},
+    function(r){
+      var fs=(r.result&&r.result.files)||[];
+      if(fs.length>1) console.warn('Seu Nonô: mais de um arquivo "'+name+'" no Drive; usando o mais recente');
+      cb(fs.length?fs[0]:null,false);
+    },
+    function(){cb(null,true);});
+}
+// cria arquivo visível (raiz do Meu Drive, sem compartilhar).
+// "properties" = visível para TODOS os apps (a assistente consegue buscar por ela);
+// "appProperties" = só para este app (mantido por compatibilidade com a especificação).
+function visCreate(name,props,payloadStr,cb){ // cb(meta|null)
+  gReq({path:'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields='+VIS_FIELDS,
+        method:'POST',headers:{'Content-Type':'multipart/related; boundary=bound'},
+        body:'--bound\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+
+             JSON.stringify({name:name,mimeType:'application/json',properties:props,appProperties:props})+
+             '\r\n--bound\r\nContent-Type: application/json\r\n\r\n'+payloadStr+'\r\n--bound--'},
+    function(r){cb(r.result);},
+    function(){cb(null);});
+}
+// PATCH só do conteúdo (sem metadata/parents)
+function visPatch(fid,obj,cb){ // cb(ok)
+  var str=JSON.stringify(obj);
+  gReq({path:'https://www.googleapis.com/upload/drive/v3/files/'+fid+'?uploadType=media&fields='+VIS_FIELDS,
+        method:'PATCH',headers:{'Content-Type':'application/json'},body:str},
+    function(r){
+      gBase={sig:visSig(r.result),raw:str,data:JSON.parse(str)};
+      cb(true);
+    },
+    function(e){
+      if(e&&e.status===404){gFileId=null;localStorage.removeItem('sn_vis_id');}
+      cb(false);
+    });
+}
+
+// backup rolante no Drive visível: guarda o estado ANTERIOR à gravação do app
+function visBackup(raw,force){
+  if(!raw||raw.length<3) return;
+  var last=parseInt(localStorage.getItem('sn_bkp_ts')||'0');
+  if(!force&&Date.now()-last<VIS_BKP_MIN) return;
+  localStorage.setItem('sn_bkp_ts',String(Date.now()));
+  function patch(id){
+    gReq({path:'https://www.googleapis.com/upload/drive/v3/files/'+id+'?uploadType=media',
+          method:'PATCH',headers:{'Content-Type':'application/json'},body:raw},
+      function(){},
+      function(e){ if(e&&e.status===404){localStorage.removeItem('sn_bkp_id');localStorage.removeItem('sn_bkp_ts');} });
+  }
+  var bid=localStorage.getItem('sn_bkp_id');
+  if(bid){patch(bid);return;}
+  visFind(VIS_BKP_NAME,'backup',function(f,err){
+    if(err) return;
+    if(f){localStorage.setItem('sn_bkp_id',f.id);patch(f.id);return;}
+    visCreate(VIS_BKP_NAME,VIS_BKP_PROPS,raw,function(m){ if(m) localStorage.setItem('sn_bkp_id',m.id); });
+  });
+}
+
+// localiza (ou cria) o arquivo visível. Migra do appDataFolder só se allowLegacy.
+function visEnsure(allowLegacy,cb,fail){
+  if(gFileId){cb(gFileId);return;}
+  var sid=localStorage.getItem('sn_vis_id');
+  if(sid){gFileId=sid;cb(sid);return;}
+  visFind(VIS_FILE_NAME,'dados',function(f,err){
+    if(err){fail();return;}
+    if(f){gFileId=f.id;localStorage.setItem('sn_vis_id',f.id);cb(f.id);return;}
+    visCreateFirst(allowLegacy,cb,fail);
+  });
+}
+function visCreateFirst(allowLegacy,cb,fail){
+  function criar(obj){
+    var o={},k;
+    for(k in obj){ if(Object.prototype.hasOwnProperty.call(obj,k)) o[k]=obj[k]; }
+    if(!o.schemaVersion) o.schemaVersion=VIS_SCHEMA;
+    o.updatedAt=new Date().toISOString();
+    o.updatedBy='app';
+    var str=JSON.stringify(o);
+    visCreate(VIS_FILE_NAME,VIS_PROPS,str,function(m){
+      if(!m||!m.id){fail();return;}
+      gFileId=m.id;
+      localStorage.setItem('sn_vis_id',m.id);
+      gBase={sig:visSig(m),raw:str,data:JSON.parse(str)};
+      showToast('Arquivo '+VIS_FILE_NAME+' criado no Drive');
+      cb(m.id);
+    });
+  }
+  if(!allowLegacy){ criar(visCompose(null,visBuildLocal(),false)); return; } // arquivo sumiu depois da carga: recria da memória
+  gReq({path:'https://www.googleapis.com/drive/v3/files',method:'GET',
+        params:{spaces:'appDataFolder',q:"name='"+DRIVE_FILE_NAME+"'",fields:'files(id,name)'}},
+    function(r){
+      var fs=(r.result&&r.result.files)||[];
+      if(!fs.length){criar({});return;}
+      visContent(fs[0].id,function(raw){
+        if(raw===null){fail();return;}
+        var o; try{o=visParse(raw);}catch(e){fail();return;}
+        criar(o); // migração: mesmo conteúdo do appData (+ metadados de controle)
+      });
+    },
+    function(){fail();});
+}
+
+// ── Mesclagem de 3 vias (base × local × Drive) ──
+function snIsObj(x){return x!==null&&typeof x==='object'&&!Array.isArray(x);}
+function snCanon(x){
+  var i,a,ks,p;
+  if(Array.isArray(x)){a=[];for(i=0;i<x.length;i++)a.push(snCanon(x[i]));return '['+a.join(',')+']';}
+  if(snIsObj(x)){
+    ks=Object.keys(x).sort();p=[];
+    for(i=0;i<ks.length;i++){if(x[ks[i]]!==undefined)p.push(JSON.stringify(ks[i])+':'+snCanon(x[ks[i]]));}
+    return '{'+p.join(',')+'}';
+  }
+  return x===undefined?'undefined':JSON.stringify(x);
+}
+function snEq(a,b){return snCanon(a)===snCanon(b);}
+function snIdArr(a){
+  if(!Array.isArray(a)) return false;
+  var seen=Object.create(null),i,e,k;
+  for(i=0;i<a.length;i++){
+    e=a[i];
+    if(!snIsObj(e)||e.id===undefined||e.id===null) return false;
+    k=String(e.id); if(seen[k]) return false; seen[k]=1;
+  }
+  return true;
+}
+function snPrimArr(a){
+  if(!Array.isArray(a)) return false;
+  for(var i=0;i<a.length;i++){ if(a[i]!==null&&typeof a[i]==='object') return false; }
+  return true;
+}
+function snIdMap(a){var m=Object.create(null);for(var i=0;i<a.length;i++)m[String(a[i].id)]=a[i];return m;}
+
+// devolve o valor mesclado (undefined = ausente). Conflito real (os dois lados
+// mudaram o mesmo ponto de forma diferente): fica a versão do Drive e registra em conf.
+function snMerge(b,l,r,path,conf){
+  var i,k,v;
+  if(snEq(l,r)) return l;   // iguais
+  if(snEq(l,b)) return r;   // só o Drive mudou
+  if(snEq(r,b)) return l;   // só o app mudou
+  if(snIsObj(l)&&snIsObj(r)){
+    var bb=snIsObj(b)?b:{},out={},keys=Object.keys(l),ks=Object.keys(r);
+    for(i=0;i<ks.length;i++){ if(keys.indexOf(ks[i])===-1) keys.push(ks[i]); }
+    for(i=0;i<keys.length;i++){
+      k=keys[i];
+      v=snMerge(bb[k],l[k],r[k],path+'/'+k,conf);
+      if(v!==undefined) out[k]=v;
+    }
+    return out;
+  }
+  if(Array.isArray(l)&&Array.isArray(r)){
+    var ba=Array.isArray(b)?b:[];
+    if(snIdArr(l)&&snIdArr(r)&&snIdArr(ba)){
+      var bm=snIdMap(ba),lm=snIdMap(l),rm=snIdMap(r),res=[],seen=Object.create(null),id;
+      for(i=0;i<r.length;i++){
+        id=String(r[i].id);seen[id]=1;
+        v=snMerge(bm[id],lm[id],rm[id],path+'['+id+']',conf);
+        if(v!==undefined)res.push(v);
+      }
+      for(i=0;i<l.length;i++){
+        id=String(l[i].id);
+        if(seen[id])continue;
+        seen[id]=1;
+        v=snMerge(bm[id],lm[id],rm[id],path+'['+id+']',conf);
+        if(v!==undefined)res.push(v);
+      }
+      return res;
+    }
+    if(snPrimArr(l)&&snPrimArr(r)&&snPrimArr(ba)){
+      var res2=[],inB=function(x){return ba.indexOf(x)!==-1;};
+      for(i=0;i<r.length;i++){ if(!(inB(r[i])&&l.indexOf(r[i])===-1)) res2.push(r[i]); } // removido localmente → sai
+      for(i=0;i<l.length;i++){ if(res2.indexOf(l[i])===-1&&!inB(l[i])) res2.push(l[i]); } // novo no app → entra
+      return res2;
+    }
+  }
+  conf.push(path||'/');
+  return r;
+}
+
+// ── carga ──
+function visLoaded(res){
+  var data;
+  try{data=visParse(res.raw);}catch(e){
+    gPageJustLoaded=false;updateSyncStatus('error');
+    alert('O arquivo '+VIS_FILE_NAME+' no Drive não está legível. O app NÃO vai gravar por cima dele. Verifique o arquivo no Drive.');
+    return;
+  }
+  gBase={sig:visSig(res.meta),raw:res.raw,data:data};
+  if(res.raw&&res.raw.length>2) applyAllData(res.raw);
+  gPageJustLoaded=false;
+  updateSyncStatus('synced');
+  visBackup(res.raw,false);
+  setTimeout(salvarBackupDiarioDrive,3000);
 }
 
 function loadFromDrive(){
   if(!gAccessToken||!gdriveReady) return;
   if(!gPageJustLoaded) return; // Não sobrescreve após interação do usuário
   updateSyncStatus('syncing');
-  findOrCreateFile(function(fid){
-    gapi.client.request({
-      path:'https://www.googleapis.com/drive/v3/files/'+fid,
-      method:'GET',params:{alt:'media'},
-      headers:{Authorization:'Bearer '+gAccessToken}
-    }).then(function(r){
-      if(r.body&&r.body.length>2) applyAllData(r.body);
-      gPageJustLoaded=false;
-      updateSyncStatus('synced');
-      setTimeout(salvarBackupDiarioDrive,3000);
-    },function(){
-      gPageJustLoaded=false;
-      updateSyncStatus('error');
+  function falhou(){gPageJustLoaded=false;updateSyncStatus('error');}
+  visEnsure(true,function(fid){
+    visRead(fid,function(res,st){
+      if(res){visLoaded(res);return;}
+      if(st===404){ // id guardado não resolve mais: procurar por nome + properties
+        gFileId=null;localStorage.removeItem('sn_vis_id');
+        visEnsure(true,function(fid2){
+          visRead(fid2,function(res2){ if(res2) visLoaded(res2); else falhou(); });
+        },falhou);
+        return;
+      }
+      falhou();
     });
-  });
+  },falhou);
 }
 
+// ── gravação com checagem de revisão ──
 function saveToDrive(){
   if(!gAccessToken||!gdriveReady) return;
   clearTimeout(syncTimeout);
   syncTimeout=setTimeout(function(){
+    if(gPageJustLoaded){saveToDrive();return;}   // espera a carga inicial terminar
+    if(gSaveBusy){gSaveAgain=true;return;}       // uma gravação por vez
+    gSaveBusy=true;
     updateSyncStatus('syncing');
-    var nk={};
-    for(var yy=2025;yy<=2027;yy++){
-      for(var mm=1;mm<=12;mm++){
-        var k='nk_'+yy+'_'+mm;
-        var v=localStorage.getItem(k);
-        if(v) nk[k]=JSON.parse(v);
-      }
-    }
-    var payload=JSON.stringify({
-      expenses:expenses,notes:notes,receitas:receitas,
-      cats:cats,archivedCats:archivedCats,nk:nk
-    });
-    findOrCreateFile(function(fid){
-      gapi.client.request({
-        path:'https://www.googleapis.com/upload/drive/v3/files/'+fid+'?uploadType=media',
-        method:'PATCH',
-        headers:{'Content-Type':'application/json','Authorization':'Bearer '+gAccessToken},
-        body:payload
-      }).then(function(){updateSyncStatus('synced');},function(){updateSyncStatus('error');});
+    visSave(0,function(){
+      gSaveBusy=false;
+      if(gSaveAgain){gSaveAgain=false;saveToDrive();}
     });
   },1500);
+}
+
+function visSave(attempt,done){
+  if(attempt>3){updateSyncStatus('error');done();return;}
+  visEnsure(false,function(fid){
+    visMeta(fid,function(m,st){
+      if(!m||m.trashed){
+        if(st===404||(m&&m.trashed)){gFileId=null;localStorage.removeItem('sn_vis_id');gBase=null;visSave(attempt+1,done);}
+        else{updateSyncStatus('error');done();}
+        return;
+      }
+      var sig=visSig(m);
+      // 1) Drive igual ao que carregamos/gravamos por último → grava direto
+      if(gBase&&sig&&sig===gBase.sig){
+        var L=visBuildLocal();
+        if(visSame(visCompose(gBase.data,L,false),gBase.data)){updateSyncStatus('synced');done();return;} // nada mudou
+        visBackup(gBase.raw,false);
+        visPatch(fid,visCompose(gBase.data,L,true),function(ok){updateSyncStatus(ok?'synced':'error');done();});
+        return;
+      }
+      // 2) Drive mudou por fora (ex.: assistente) → ler, mesclar e só então gravar
+      visRead(fid,function(res){
+        if(!res){updateSyncStatus('error');done();return;}
+        var R; try{R=visParse(res.raw);}catch(e){R=null;}
+        if(!R){
+          if(!gWarnedBad){gWarnedBad=true;alert('O arquivo '+VIS_FILE_NAME+' no Drive não está legível. O app NÃO vai gravar por cima dele.');}
+          updateSyncStatus('error');done();return;
+        }
+        var baseData=gBase?gBase.data:{};
+        var L2=visCompose(gBase?gBase.data:null,visBuildLocal(),false);
+        var conf=[];
+        var merged;
+        try{merged=snMerge(baseData,L2,R,'',conf);}catch(e2){
+          console.error('merge',e2);updateSyncStatus('error');
+          alert('Não consegui mesclar as alterações do Drive com as suas. Nada foi gravado; recarregue o app.');
+          done();return;
+        }
+        if(Array.isArray(merged.cats)&&snPrimArr(merged.cats)) merged.cats.sort(function(a,b){return String(a).localeCompare(String(b),'pt-BR');});
+        if(Array.isArray(merged.archivedCats)&&snPrimArr(merged.archivedCats)) merged.archivedCats.sort(function(a,b){return String(a).localeCompare(String(b),'pt-BR');});
+        var externo=!gBase||!visSame(R,gBase.data);
+        // confere de novo que o Drive não mudou durante a mesclagem
+        visMeta(fid,function(m3){
+          if(!m3||visSig(m3)!==visSig(res.meta)){visSave(attempt+1,done);return;}
+          visBackup(res.raw,true);   // guarda a versão do Drive que vai ser substituída
+          applyAllData(JSON.stringify(merged)); // memória + localStorage + tela
+          var fin=visCompose(merged,merged,true);
+          visPatch(fid,fin,function(ok){
+            updateSyncStatus(ok?'synced':'error');
+            if(ok&&externo){
+              if(conf.length) alert('O arquivo do Drive foi alterado por fora e mesclei com as suas mudanças. Em '+conf.length+' ponto(s) os dois lados mudaram a mesma coisa; mantive a versão do Drive:\n'+conf.slice(0,5).join('\n')+'\n\nConfira no app.');
+              else showToast('Alterações externas do Drive mescladas');
+            }
+            done();
+          });
+        });
+      });
+    });
+  },function(){updateSyncStatus('error');done();});
 }
 
 function salvarBackupDiarioDrive(){
@@ -2583,7 +2902,7 @@ function updateSyncDot(){
     dot.className='sync-dot connected';
     btn.textContent='Desconectar';
     btn.className='btn-gdrive connected';
-    if(st) st.textContent='Conectado ao Google Drive';
+    if(st) st.textContent='Conectado ao Google Drive · arquivo JSON visível';
   } else {
     dot.className='sync-dot';
     btn.textContent='Conectar';
